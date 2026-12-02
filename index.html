@@ -48,11 +48,9 @@ ol.tracks li{margin:2px 0}
 
 <section class="card" id="setup">
   <h2>1. Impostazioni</h2>
-  <p class="muted">Questi codici restano solo in questo browser. Non vanno incollati in chat.</p>
+  <p class="muted">Il codice resta solo in questo browser. Non va incollato in chat. Genere, lingua e umore li ricavo da MusicBrainz, un archivio musicale gratuito che non richiede codici.</p>
   <label for="clientId">Client ID dell'app Spotify</label>
   <input type="text" id="clientId" placeholder="es. 3f1c...">
-  <label for="lfmKey">API key di Last.fm (serve per capire genere, lingua e umore)</label>
-  <input type="text" id="lfmKey" placeholder="es. a1b2c3...">
   <p class="muted">Indirizzo di ritorno da inserire nell'app Spotify (Redirect URI): <code id="redirectShow"></code></p>
   <div class="row" style="margin-top:10px">
     <button id="saveBtn">Salva</button>
@@ -70,7 +68,6 @@ ol.tracks li{margin:2px 0}
   <h2>3. Analizza la tua musica</h2>
   <label class="check"><input type="checkbox" id="optLiked" checked> I brani che hai messo "Mi piace"</label>
   <label class="check"><input type="checkbox" id="optPlaylists"> I brani delle playlist create da te</label>
-  <label class="check"><input type="checkbox" id="optTrackTags" checked> Analisi brano per brano (più precisa sull'umore, ma più lenta: circa 4 brani al secondo la prima volta)</label>
   <div class="row" style="margin-top:8px"><button class="primary" id="analyzeBtn">Analizza</button><button id="stopBtn" class="hidden">Ferma</button></div>
   <div class="progress"><div id="bar"></div></div>
   <div id="log"></div>
@@ -113,10 +110,8 @@ function esc(s){ return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&l
 /* ---------- Impostazioni ---------- */
 $("redirectShow").textContent = REDIRECT;
 $("clientId").value = store.get("clientId") || "";
-$("lfmKey").value = store.get("lfmKey") || "";
 $("saveBtn").onclick = () => {
   store.set("clientId", $("clientId").value.trim());
-  store.set("lfmKey", $("lfmKey").value.trim());
   $("saveBtn").textContent = "Salvato ✓";
   setTimeout(() => $("saveBtn").textContent = "Salva", 1500);
 };
@@ -192,30 +187,37 @@ function asTrack(row){
   return {id:t.id, uri:t.uri, name:t.name, artists:(t.artists||[]).map(a => ({id:a.id, name:a.name}))};
 }
 
-/* ---------- Last.fm ---------- */
-let lastLfm = 0;
-async function lfm(params){
-  const key = store.get("lfmKey");
-  if (!key) return [];
-  const gap = 260 - (Date.now() - lastLfm); if (gap > 0) await sleep(gap);
-  lastLfm = Date.now();
-  const p = new URLSearchParams({...params, api_key:key, format:"json", autocorrect:"1"});
-  try {
-    const r = await fetch("https://ws.audioscrobbler.com/2.0/?" + p);
-    const j = await r.json();
-    if (j.error === 10 || j.error === 26) throw new Error("La API key di Last.fm non è valida.");
-    const tags = (j.toptags && j.toptags.tag) || [];
-    return (Array.isArray(tags) ? tags : [tags]).filter(t => Number(t.count) >= 5).slice(0, 12).map(t => t.name.toLowerCase().trim());
-  } catch(e){ if (/API key/.test(e.message)) throw e; return []; }
+/* ---------- MusicBrainz (gratuito, senza codici) ---------- */
+let lastMb = 0;
+const norm = x => String(x).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
+async function mbGet(url, tries = 0){
+  const gap = 1100 - (Date.now() - lastMb); if (gap > 0) await sleep(gap);
+  lastMb = Date.now();
+  const r = await fetch(url, {headers:{Accept:"application/json"}});
+  if ((r.status === 503 || r.status === 429) && tries < 3) { await sleep(3000); return mbGet(url, tries + 1); }
+  if (!r.ok) throw new Error("MusicBrainz " + r.status);
+  return r.json();
 }
-async function cached(key, fn){
+async function mbArtist(name){
+  const key = "mb:a:" + name.toLowerCase();
   const hit = store.get(key);
-  if (hit !== null) return hit ? hit.split("|") : [];
-  const v = await fn(); store.set(key, v.join("|")); return v;
+  if (hit !== null) { try { return JSON.parse(hit); } catch(e){} }
+  let res = {tags:[], country:""};
+  try {
+    const q = 'artist:"' + name.replace(/["\\]/g, " ") + '"';
+    const j = await mbGet("https://musicbrainz.org/ws/2/artist?fmt=json&limit=5&query=" + encodeURIComponent(q));
+    const list = j.artists || [];
+    const a = list.find(x => x.score >= 85 && norm(x.name) === norm(name)) || list.find(x => x.score >= 98);
+    if (a) {
+      let tags = a.tags, genres = [];
+      if (!tags) { const d = await mbGet("https://musicbrainz.org/ws/2/artist/" + a.id + "?fmt=json&inc=genres+tags"); tags = d.tags; genres = d.genres || []; }
+      const all = [...genres, ...(tags || [])].sort((x, y) => (y.count || 0) - (x.count || 0)).map(t => t.name.toLowerCase());
+      res = {tags:[...new Set(all)].slice(0, 15), country:a.country || (a.area && a.area["iso-3166-1-codes"] || [""])[0] || ""};
+    }
+  } catch(e){ return res; } // errore di rete: non lo salvo, riproverò la prossima volta
+  store.set(key, JSON.stringify(res));
+  return res;
 }
-const cleanTitle = s => s.replace(/\s*[-–]\s*(\d{4}\s*)?(remaster|live|mono|stereo|version|edit|radio|deluxe|demo).*$/i, "").replace(/\s*[\(\[](feat|with|ft)\.?[^\)\]]*[\)\]]/i, "").trim();
-const artistTags = name => cached("lfm:a:" + name.toLowerCase(), () => lfm({method:"artist.gettoptags", artist:name}));
-const trackTags = t => cached("lfm:t:" + (t.artists[0]?.name||"").toLowerCase() + "|" + cleanTitle(t.name).toLowerCase(), () => lfm({method:"track.gettoptags", artist:t.artists[0]?.name||"", track:cleanTitle(t.name)}));
 
 /* ---------- Regole di classificazione (modificabili) ---------- */
 const GENRES = [
@@ -243,6 +245,15 @@ const LANGS = [
   ["🇰🇷 Coreano", /korean|k-?pop/],
   ["🇯🇵 Giapponese", /japan|j-?pop|j-?rock|anime/]
 ];
+const COUNTRY_LANG = {IT:"🇮🇹 Italiano", SM:"🇮🇹 Italiano", ES:"🇪🇸 Spagnolo", MX:"🇪🇸 Spagnolo", AR:"🇪🇸 Spagnolo", CO:"🇪🇸 Spagnolo", CL:"🇪🇸 Spagnolo", PE:"🇪🇸 Spagnolo", VE:"🇪🇸 Spagnolo", CU:"🇪🇸 Spagnolo", PR:"🇪🇸 Spagnolo", UY:"🇪🇸 Spagnolo", EC:"🇪🇸 Spagnolo", DO:"🇪🇸 Spagnolo", FR:"🇫🇷 Francese", DE:"🇩🇪 Tedesco", AT:"🇩🇪 Tedesco", BR:"🇧🇷 Portoghese", PT:"🇧🇷 Portoghese", KR:"🇰🇷 Coreano", JP:"🇯🇵 Giapponese"};
+// Quando non ci sono etichette sull'umore, lo deduco dal genere (è un'ipotesi).
+const GENRE_HINTS = {
+  "🎤 Rap e Hip hop":["⚡ Energica","🏃 Allenamento"], "🤘 Metal":["⚡ Energica","🏃 Allenamento"], "🧷 Punk":["⚡ Energica","🏃 Allenamento"],
+  "🌀 Indie e Alternative":["🌧️ Malinconica","🚗 In viaggio"], "🎸 Rock":["⚡ Energica","🚗 In viaggio"], "🎛️ Elettronica e Dance":["⚡ Energica","🎉 Festa"],
+  "🎷 R&B, Soul e Funk":["❤️ Romantica","🛋️ Serata tranquilla"], "🎺 Jazz e Blues":["😌 Rilassante","🛋️ Serata tranquilla"],
+  "🎻 Classica e Colonne sonore":["😌 Rilassante","📚 Studio e concentrazione"], "🪕 Cantautorato, Folk e Acustico":["😌 Rilassante","🛋️ Serata tranquilla"],
+  "💃 Latina e Reggaeton":["☀️ Allegra","🎉 Festa"], "🌴 Reggae e Ska":["☀️ Allegra","🚗 In viaggio"], "🌸 K-pop e J-pop":["☀️ Allegra","🎉 Festa"], "✨ Pop":["☀️ Allegra","🎙️ Da cantare"]
+};
 const MOODS = [
   ["😌 Rilassante", /chill|relax|mellow|\bcalm\b|\bsoft\b|peaceful|easy listening|lounge|smooth|dreamy/],
   ["🌧️ Malinconica", /\bsad\b|melanchol|depress|heartbreak|bittersweet|nostalg|lonely|sadness/],
@@ -277,15 +288,18 @@ function scriptLang(text){
   return null;
 }
 function classify(t){
-  const tags = [...t.trackTags, ...t.artistTags, ...t.spGenres];
+  const tags = [...t.artistTags, ...t.spGenres];
   const res = {genre:[], lang:[], mood:[], occasion:[]};
   const g = firstMatch(tags, GENRES); if (g) res.genre.push(g);
   const byScript = scriptLang(t.name + " " + t.artists.map(a => a.name).join(" "));
-  const l = byScript ? {name:byScript, tag:"alfabeto"} : firstMatch(tags, LANGS);
+  const l = byScript ? {name:byScript, tag:"alfabeto"} : firstMatch(tags, LANGS) || (COUNTRY_LANG[t.country] && {name:COUNTRY_LANG[t.country], tag:"paese dell'artista: " + t.country});
   if (l) res.lang.push(l);
-  else if (tags.length) res.lang.push({name:"🇬🇧 Inglese (ipotesi)", tag:"nessuna altra lingua trovata"});
+  else if (tags.length || t.country) res.lang.push({name:"🇬🇧 Inglese (ipotesi)", tag:"nessuna altra lingua trovata"});
   res.mood = allMatches(tags, MOODS, 2);
   res.occasion = allMatches(tags, OCCASIONS, 2);
+  const hint = g && GENRE_HINTS[g.name];
+  if (hint && !res.mood.length) res.mood.push({name:hint[0], tag:"dedotto dal genere"});
+  if (hint && !res.occasion.length) res.occasion.push({name:hint[1], tag:"dedotto dal genere"});
   return res;
 }
 
@@ -293,7 +307,6 @@ function classify(t){
 const state = {me:null, tracks:[], groups:null, tab:"genre", stop:false, demo:false, names:{}, unchecked:new Set()};
 async function analyze(){
   if (!store.get("refreshToken")) { log("Accedi prima a Spotify."); return; }
-  if (!store.get("lfmKey")) log("Attenzione: senza la API key di Last.fm non posso capire genere, lingua e umore.");
   state.stop = false; state.demo = false;
   $("analyzeBtn").disabled = true; $("stopBtn").classList.remove("hidden");
   const bar = $("bar");
@@ -330,10 +343,12 @@ async function analyze(){
       useSpGenres = !!(probe && Array.isArray(probe.genres) && probe.genres.length);
     }
     const artists = [...new Set(tracks.flatMap(t => t.artists.slice(0,1).map(a => a.name)))];
-    const aTags = {};
+    const aInfo = {};
     for (let i = 0; i < artists.length && !state.stop; i++) {
-      aTags[artists[i]] = await artistTags(artists[i]);
-      if (i % 5 === 0) { log("Cerco informazioni sugli artisti: " + (i+1) + " di " + artists.length); bar.style.width = (30 + 30 * (i+1) / artists.length) + "%"; }
+      aInfo[artists[i]] = await mbArtist(artists[i]);
+      const left = Math.ceil((artists.length - i) * 1.1 / 60);
+      log("Cerco informazioni sugli artisti: " + (i+1) + " di " + artists.length + (left > 1 ? " (circa " + left + " minuti rimasti; la prossima volta sarà molto più veloce)" : ""));
+      bar.style.width = (30 + 70 * (i+1) / artists.length) + "%";
     }
     if (useSpGenres) {
       const ids = [...new Set(tracks.map(t => t.artists[0].id))];
@@ -343,12 +358,11 @@ async function analyze(){
         await sleep(100);
       }
     }
-    for (let i = 0; i < tracks.length && !state.stop; i++) {
-      const t = tracks[i];
-      t.artistTags = aTags[t.artists[0].name] || [];
+    for (const t of tracks) {
+      const info = aInfo[t.artists[0].name];
+      if (!info) continue;
+      t.artistTags = info.tags; t.country = info.country;
       t.spGenres = genreCache[t.artists[0].id] || [];
-      t.trackTags = $("optTrackTags").checked ? await trackTags(t) : [];
-      if (i % 5 === 0) { log("Analizzo i brani: " + (i+1) + " di " + tracks.length); bar.style.width = (60 + 40 * (i+1) / tracks.length) + "%"; }
     }
     state.tracks = tracks.filter(t => t.artistTags);
     bar.style.width = "100%";
@@ -475,7 +489,7 @@ const DEMO = [
 ];
 $("demoBtn").onclick = () => {
   state.demo = true;
-  state.tracks = DEMO.map(([name, artist, tags], i) => ({id:"demo" + i, uri:"", name, artists:[{id:"", name:artist}], artistTags:tags.split("|"), trackTags:[], spGenres:[]}));
+  state.tracks = DEMO.map(([name, artist, tags], i) => ({id:"demo" + i, uri:"", name, artists:[{id:"", name:artist}], artistTags:tags.split("|"), country:"", spGenres:[]}));
   $("minSize").value = 1;
   log("Dati di esempio caricati: 30 brani inventati per vedere come funziona.");
   buildGroups(); render();
